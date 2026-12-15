@@ -38,7 +38,7 @@ class StoreWeldingChecksheetRequest extends FormRequest
             'machine_no' => ['nullable', 'string', 'max:20'],
             'letter_code' => ['nullable', 'string', 'max:10'],
             'prod_qty' => ['nullable', 'integer', 'min:0'],
-            'job_number' => ['nullable', 'string', 'max:50'],
+            'job_number' => ['required_if:duplicate_sequence_mode,next_letter', 'nullable', 'string', 'max:50'],
             'quantity' => ['nullable', 'integer', 'min:0'],
             'temperature' => ['nullable', 'numeric'],
             'duplicate_sequence_mode' => ['nullable', Rule::in(['next_letter', 'same_letter_new_run'])],
@@ -92,6 +92,7 @@ class StoreWeldingChecksheetRequest extends FormRequest
             'checksheet_type_id.required' => 'Select an active checksheet type.',
             'checksheet_type_id.exists' => 'The selected checksheet type is unavailable or inactive.',
             'item_config_id.exists' => 'The selected item code is unavailable, inactive, or belongs to another checksheet type.',
+            'job_number.required_if' => 'Enter the Job Number for this run.',
         ];
     }
 
@@ -164,30 +165,21 @@ class StoreWeldingChecksheetRequest extends FormRequest
             return;
         }
 
-        $submittedQuantity = $this->input('quantity');
-        $normalizedQuantity = $submittedQuantity === null || $submittedQuantity === ''
-            ? null
-            : (int) $submittedQuantity;
-
-        if ($normalizedQuantity !== $source->quantity) {
-            return;
-        }
-
         $sourceType = $source->type;
-
-        if (! $sourceType instanceof WeldingChecksheetType) {
-            $validator->errors()->add('quantity', 'Change the Lot Quantity before continuing.');
-
-            return;
-        }
-
-        $configuredLotFieldKeys = collect($sourceType->material_fields ?? [])
+        $materialFields = $sourceType instanceof WeldingChecksheetType ? $sourceType->material_fields : [];
+        $configuredLotFieldKeys = collect($materialFields)
             ->pluck('key')
             ->filter()
             ->values();
 
         if ($configuredLotFieldKeys->isEmpty()) {
-            $validator->errors()->add('quantity', 'Change the Lot Quantity before continuing.');
+            $submittedQuantity = $this->input('quantity');
+            $normalizedQuantity = $submittedQuantity === null || $submittedQuantity === ''
+                ? null
+                : (int) $submittedQuantity;
+            if ($normalizedQuantity === $source->quantity) {
+                $validator->errors()->add('quantity', 'Change the Lot Quantity before continuing.');
+            }
 
             return;
         }
@@ -195,13 +187,13 @@ class StoreWeldingChecksheetRequest extends FormRequest
         $submittedLotFields = $this->input('material_fields', []);
         $sourceLotFields = $source->material_fields ?? [];
         $hasChangedLotField = $configuredLotFieldKeys->contains(function (string $key) use ($submittedLotFields, $sourceLotFields) {
-            return trim((string) ($submittedLotFields[$key] ?? '')) !== trim((string) ($sourceLotFields[$key] ?? ''));
+            $submittedLot = trim((string) ($submittedLotFields[$key] ?? ''));
+
+            return $submittedLot !== '' && $submittedLot !== trim((string) ($sourceLotFields[$key] ?? ''));
         });
 
         if (! $hasChangedLotField) {
-            $message = 'Change Lot Quantity or at least one Material Lot Field before continuing.';
-            $validator->errors()->add('quantity', $message);
-            $validator->errors()->add('material_fields', $message);
+            $validator->errors()->add('material_fields', 'Enter at least one new Material Lot Number before continuing.');
         }
     }
 

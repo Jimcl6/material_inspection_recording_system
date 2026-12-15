@@ -231,30 +231,34 @@ const normalizedLotQuantity = (value: number | string | null | undefined): numbe
     const numericValue = Number(value);
     return Number.isFinite(numericValue) ? numericValue : null;
 };
-const hasConfiguredLotFields = computed(() => Boolean(selectedType.value?.material_fields?.length));
-const hasChangedLotField = computed(() => (selectedType.value?.material_fields || []).some(field => (
-    normalizedLotFieldValue(form.material_fields?.[field.key])
-        !== normalizedLotFieldValue(sourceMaterialFields[field.key])
-)));
+const sourceLotFields = props.types.find(type => type.id === props.checksheet?.checksheet_type_id)?.material_fields ?? [];
+const hasConfiguredLotFields = sourceLotFields.length > 0;
+const hasChangedLotField = computed(() => sourceLotFields.some(field => {
+    const lotNumber = normalizedLotFieldValue(form.material_fields?.[field.key]);
+    return lotNumber !== '' && lotNumber !== normalizedLotFieldValue(sourceMaterialFields[field.key]);
+}));
 const hasChangedLotQuantity = computed(() => (
-    !isNextLetterDuplicate.value
-    || normalizedLotQuantity(form.quantity) !== normalizedLotQuantity(sourceLotQuantity)
+    normalizedLotQuantity(form.quantity) !== normalizedLotQuantity(sourceLotQuantity)
 ));
-const canAdvanceNextLetterLotStep = computed(() => hasChangedLotField.value || hasChangedLotQuantity.value);
-const nextLetterLotChangeMessage = computed(() => hasConfiguredLotFields.value
-    ? 'Change the Lot Quantity or at least one Material Lot Field before continuing.'
-    : 'Change the Lot Quantity before continuing.');
+const hasJobNumber = computed(() => form.job_number.trim() !== '');
+const jobNumberRequiredMessage = 'Enter the Job Number for this run.';
+const hasRequiredLotChange = computed(() => hasConfiguredLotFields
+    ? hasChangedLotField.value
+    : hasChangedLotQuantity.value);
+const nextLetterLotChangeMessage = hasConfiguredLotFields
+    ? 'Enter at least one new Material Lot Number before continuing.'
+    : 'Change the Lot Quantity before continuing.';
 const nextStepDisabled = computed(() => (
     currentStep.value === 1
     && isNextLetterDuplicate.value
-    && !canAdvanceNextLetterLotStep.value
+    && (!hasJobNumber.value || !hasRequiredLotChange.value)
 ));
 const nextStepDisabledMessage = computed(() => {
     if (!nextStepDisabled.value) {
         return '';
     }
 
-    return nextLetterLotChangeMessage.value;
+    return hasJobNumber.value ? nextLetterLotChangeMessage : jobNumberRequiredMessage;
 });
 
 const itemConfigs = computed(() => selectedType.value?.item_configs || []);
@@ -372,11 +376,14 @@ const clearMaterialFields = (): void => {
 };
 
 const refreshLetterCode = async (): Promise<void> => {
+    const requestId = ++letterCodeRequestId;
     if (!canRefreshLetterCode.value || !form.checksheet_type_id || !form.production_date) {
         return;
     }
 
-    const requestId = ++letterCodeRequestId;
+    if (isNextLetterDuplicate.value && requestId > 1) {
+        form.letter_code = '';
+    }
     const url = new URL(route('welding-checksheets.next-letter-code'), window.location.origin);
     url.searchParams.set('checksheet_type_id', String(form.checksheet_type_id));
     url.searchParams.set('production_date', String(form.production_date));
@@ -384,7 +391,8 @@ const refreshLetterCode = async (): Promise<void> => {
     const optionalParams: Record<string, string | number | null> = {
         item_code: form.item_code || null,
         machine_no: form.machine_no || null,
-        job_number: form.job_number || null,
+        job_number: form.job_number.trim() || null,
+        source_checksheet_id: isNextLetterDuplicate.value ? form.source_checksheet_id : null,
     };
 
     Object.entries(optionalParams).forEach(([key, value]) => {
@@ -402,11 +410,11 @@ const refreshLetterCode = async (): Promise<void> => {
         }
 
         const payload = await response.json();
-        if (payload?.letter_code) {
+        if (requestId === letterCodeRequestId && payload?.letter_code) {
             form.letter_code = payload.letter_code;
         }
     } catch {
-        // The server recalculates a missing letter during submit, so a failed preview is non-blocking.
+        // The server assigns the letter if the preview is unavailable.
     }
 };
 
@@ -460,25 +468,42 @@ watch(
     { immediate: true }
 );
 
+watch(hasJobNumber, hasNumber => {
+    if (isNextLetterDuplicate.value && hasNumber) {
+        form.clearErrors('job_number');
+    }
+});
+
 if (!form.samples.length && firstType) {
     syncTemplateFields(true);
 } else {
     syncTemplateFields(false);
 }
 
+const focusJobNumber = () => {
+    void nextTick(() => {
+        document.getElementById('welding-job-number')?.focus();
+    });
+};
+
 onMounted(() => {
-    if (!isSameLetterNewRun.value) {
+    if (!isSameLetterNewRun.value && (!isNextLetterDuplicate.value || isTabletMode.value)) {
         return;
     }
 
-    nextTick(() => {
-        document.getElementById('welding-job-number')?.focus();
-    });
+    focusJobNumber();
 });
 
 const submit = () => {
     if (!hasTypes.value) {
         form.setError('checksheet_type_id', 'No active welding checksheet types are available.');
+        return;
+    }
+
+    if (isNextLetterDuplicate.value && !hasJobNumber.value) {
+        form.setError('job_number', jobNumberRequiredMessage);
+        currentStep.value = 1;
+        focusJobNumber();
         return;
     }
 
@@ -492,7 +517,16 @@ const submit = () => {
         return;
     }
 
-    form.post(route('welding-checksheets.store'));
+    form.post(route('welding-checksheets.store'), {
+        onError: errors => {
+            if (isNextLetterDuplicate.value && (errors.job_number || errors.material_fields || errors.quantity || errors.letter_code)) {
+                currentStep.value = 1;
+                if (errors.job_number) {
+                    focusJobNumber();
+                }
+            }
+        },
+    });
 };
 
 const submitLabel = computed(() => {
@@ -1019,11 +1053,7 @@ const sampleInputTitle = (sample: ChecksheetSample, index: number): string | und
             <div class="p-6">
                 <h3 class="text-lg font-medium text-gray-900 mb-4">Production Details</h3>
                 <div v-if="isNextLetterDuplicate" class="mb-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-                    <p class="font-medium">{{ nextLetterLotChangeMessage }}</p>
-                    <ul class="mt-2 space-y-1">
-                        <li>Lot Quantity: {{ hasChangedLotQuantity ? 'Changed' : 'Unchanged' }}</li>
-                        <li v-if="hasConfiguredLotFields">Material Lot Fields: {{ hasChangedLotField ? 'At least one changed' : 'Unchanged' }}</li>
-                    </ul>
+                    <p class="font-medium">{{ jobNumberRequiredMessage }} {{ nextLetterLotChangeMessage }}</p>
                 </div>
                 <div v-if="isSameLetterNewRun" class="mb-4 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
                     Letter Code {{ props.sourceLetterCode || form.letter_code || 'N/A' }} will stay the same. Enter the new Job Order # for this run.
@@ -1070,7 +1100,9 @@ const sampleInputTitle = (sample: ChecksheetSample, index: number): string | und
                             class="w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm"
                             :class="canAutoManageLetterCode ? 'bg-gray-50 text-gray-700' : ''"
                             :readonly="canAutoManageLetterCode"
+                            :placeholder="isNextLetterDuplicate ? 'Assigned when saved' : undefined"
                         />
+                        <p v-if="form.errors.letter_code" class="mt-1 text-sm text-red-600">{{ form.errors.letter_code }}</p>
                     </div>
                     <div>
                         <NumericKeypadField
@@ -1096,22 +1128,25 @@ const sampleInputTitle = (sample: ChecksheetSample, index: number): string | und
                             <p v-if="form.errors.prod_qty" class="mt-1 text-sm text-red-600">{{ form.errors.prod_qty }}</p>
                         </template>
                     </div>
-                    <div :class="isSameLetterNewRun ? 'rounded-md ring-2 ring-emerald-200 ring-offset-2' : ''">
+                    <div :class="isDuplicate ? 'rounded-md ring-2 ring-emerald-200 ring-offset-2' : ''">
                         <TabletTextKeyboardField
                             v-if="isTabletMode"
                             id="welding-job-number"
                             v-model="form.job_number"
-                            label="Job Order #"
+                            :label="isNextLetterDuplicate ? 'Job Order # *' : 'Job Order #'"
                             dialog-title="Job Order #"
                             placeholder="Tap to enter job"
                             :error="form.errors.job_number"
                         />
                         <template v-else>
-                            <label class="block text-sm font-medium text-gray-700 mb-1">Job Order #</label>
+                            <label for="welding-job-number" class="block text-sm font-medium text-gray-700 mb-1">
+                                {{ isNextLetterDuplicate ? 'Job Order # *' : 'Job Order #' }}
+                            </label>
                             <input
                                 id="welding-job-number"
                                 v-model="form.job_number"
                                 type="text"
+                                :aria-required="isNextLetterDuplicate || undefined"
                                 class="w-full rounded-md shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm"
                                 :class="form.errors.job_number ? 'border-red-500' : 'border-gray-300'"
                             />

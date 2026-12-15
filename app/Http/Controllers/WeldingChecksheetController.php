@@ -15,6 +15,7 @@ use App\Services\ActivityService;
 use App\Services\ApprovalNotificationService;
 use App\Services\ApprovalWorkflowService;
 use App\Services\DuplicateRecordGuard;
+use App\Services\WeldingLetterSequence;
 use App\Support\CasingTankPdfTemplates;
 use App\Support\SpreadsheetImportSecurity;
 use Illuminate\Http\Request;
@@ -81,7 +82,7 @@ class WeldingChecksheetController extends Controller
         return Inertia::render('WeldingChecksheets/Create', $this->formOptions());
     }
 
-    public function duplicate(Request $request, WeldingChecksheet $welding_checksheet)
+    public function duplicate(Request $request, WeldingChecksheet $welding_checksheet, WeldingLetterSequence $letterSequence)
     {
         $welding_checksheet->load(['type', 'itemConfig', 'samples']);
         $sequenceMode = in_array($request->input('sequence_mode'), ['next_letter', 'same_letter_new_run'], true)
@@ -92,10 +93,10 @@ class WeldingChecksheetController extends Controller
         $duplicate['production_date'] = $welding_checksheet->production_date->format('Y-m-d');
         if ($sequenceMode === 'same_letter_new_run') {
             $duplicate['letter_code'] = $welding_checksheet->letter_code;
-            $duplicate['job_number'] = '';
         } else {
-            $duplicate['letter_code'] = $this->nextLetterForData($duplicate);
+            $duplicate['letter_code'] = $letterSequence->nextForCopy($welding_checksheet);
         }
+        $duplicate['job_number'] = '';
 
         return Inertia::render('WeldingChecksheets/Create', array_merge($this->formOptions(), [
             'checksheet' => $duplicate,
@@ -108,7 +109,7 @@ class WeldingChecksheetController extends Controller
         ]));
     }
 
-    public function nextLetterCode(Request $request)
+    public function nextLetterCode(Request $request, WeldingLetterSequence $letterSequence)
     {
         $data = $request->validate([
             'checksheet_type_id' => ['required', 'exists:welding_checksheet_types,id'],
@@ -116,10 +117,17 @@ class WeldingChecksheetController extends Controller
             'production_date' => ['required', 'date'],
             'machine_no' => ['nullable', 'string', 'max:20'],
             'job_number' => ['nullable', 'string', 'max:50'],
+            'source_checksheet_id' => ['nullable', 'integer', 'exists:welding_checksheets,id,deleted_at,NULL'],
         ]);
 
+        $source = isset($data['source_checksheet_id'])
+            ? WeldingChecksheet::findOrFail($data['source_checksheet_id'])
+            : null;
+
         return response()->json([
-            'letter_code' => $this->nextLetterForData($data),
+            'letter_code' => $source
+                ? $letterSequence->nextForCopy($source, filled($data['job_number'] ?? null) ? $data : null)
+                : $letterSequence->nextFor($data),
         ]);
     }
 
@@ -127,20 +135,18 @@ class WeldingChecksheetController extends Controller
         StoreWeldingChecksheetRequest $request,
         ApprovalWorkflowService $approvalWorkflowService,
         ApprovalNotificationService $approvalNotificationService,
-        DuplicateRecordGuard $duplicateRecordGuard
+        DuplicateRecordGuard $duplicateRecordGuard,
+        WeldingLetterSequence $letterSequence
     ) {
         $data = $this->prepareChecksheetData($request->validated());
         $data['created_by'] = Auth::id();
         $data['updated_by'] = Auth::id();
-        if (empty($data['letter_code'])) {
-            $data['letter_code'] = $this->nextLetterForData($data);
-        }
         $data = array_merge($data, $approvalWorkflowService->initialState());
 
         $samples = $data['samples'] ?? [];
         unset($data['samples']);
 
-        $checksheet = $duplicateRecordGuard->create(
+        $create = fn (array $data) => $duplicateRecordGuard->create(
             WeldingChecksheet::class,
             [
                 'checksheet_type_id' => $data['checksheet_type_id'],
@@ -158,6 +164,16 @@ class WeldingChecksheetController extends Controller
                 return $checksheet;
             }
         );
+
+        if ($request->input('duplicate_sequence_mode') === 'next_letter') {
+            $source = WeldingChecksheet::findOrFail($request->validated('source_checksheet_id'));
+            $checksheet = $letterSequence->createCopy($source, $data, $create);
+        } else {
+            if (empty($data['letter_code'])) {
+                $data['letter_code'] = $letterSequence->nextFor($data);
+            }
+            $checksheet = $create($data);
+        }
 
         ActivityService::log(
             'create',
@@ -543,72 +559,6 @@ class WeldingChecksheetController extends Controller
         $data['material_fields'] = $data['material_fields'] ?? [];
 
         return $data;
-    }
-
-    protected function nextLetterForData(array $data): string
-    {
-        $criteria = $this->letterSequenceCriteria($data);
-
-        $letters = WeldingChecksheet::query()
-            ->where($criteria)
-            ->whereNotNull('letter_code')
-            ->pluck('letter_code')
-            ->map(fn ($letter) => $this->letterToNumber((string) $letter))
-            ->filter(fn (?int $number) => $number !== null)
-            ->values();
-
-        if ($letters->isEmpty()) {
-            return 'A';
-        }
-
-        return $this->numberToLetter($letters->max() + 1);
-    }
-
-    protected function letterSequenceCriteria(array $data): array
-    {
-        return [
-            'checksheet_type_id' => (int) $data['checksheet_type_id'],
-            'item_code' => $this->cleanTextValue($data['item_code'] ?? null),
-            'production_date' => $this->normalizeProductionDate($data['production_date']),
-            'machine_no' => $this->cleanTextValue($data['machine_no'] ?? null),
-            'job_number' => $this->cleanTextValue($data['job_number'] ?? null),
-        ];
-    }
-
-    protected function normalizeProductionDate($value): string
-    {
-        if ($value instanceof \DateTimeInterface) {
-            return $value->format('Y-m-d');
-        }
-
-        return date('Y-m-d', strtotime((string) $value));
-    }
-
-    protected function letterToNumber(string $letter): ?int
-    {
-        $letter = strtoupper(trim($letter));
-        if ($letter === '' || ! preg_match('/^[A-Z]+$/', $letter)) {
-            return null;
-        }
-
-        $number = 0;
-        foreach (str_split($letter) as $char) {
-            $number = ($number * 26) + (ord($char) - ord('A') + 1);
-        }
-
-        return $number;
-    }
-
-    protected function numberToLetter(int $number): string
-    {
-        $letter = '';
-        while ($number > 0) {
-            $number--;
-            $letter = chr(($number % 26) + ord('A')).$letter;
-            $number = intdiv($number, 26);
-        }
-
-        return $letter;
     }
 
     protected function registerItemConfig(array $data): WeldingItemConfig
