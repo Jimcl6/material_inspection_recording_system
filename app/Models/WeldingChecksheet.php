@@ -21,6 +21,7 @@ class WeldingChecksheet extends Model
         'production_date',
         'machine_no',
         'letter_code',
+        'letter_sequence_id',
         'prod_qty',
         'job_number',
         'quantity',

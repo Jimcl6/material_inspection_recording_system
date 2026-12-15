@@ -42,7 +42,7 @@ const emit = defineEmits<{
                     @click="emit('select', 'next_letter')"
                 >
                     <span class="block text-sm font-semibold text-indigo-900">Next letter for this run</span>
-                    <span class="mt-1 block text-sm text-indigo-700">Assigns the next Letter Code, then asks you to change Lot Quantity or at least one Material Lot Field.</span>
+                    <span class="mt-1 block text-sm text-indigo-700">Continues the Letter Code sequence. Enter the Job Number and a new Material Lot Number, or change Lot Quantity when there are no lot fields.</span>
                 </button>
 
                 <button
