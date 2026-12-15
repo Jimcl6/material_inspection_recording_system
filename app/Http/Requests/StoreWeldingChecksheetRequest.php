@@ -165,7 +165,9 @@ class StoreWeldingChecksheetRequest extends FormRequest
             return;
         }
 
-        $configuredLotFieldKeys = collect($source->type?->material_fields ?? [])
+        $sourceType = $source->type;
+        $materialFields = $sourceType instanceof WeldingChecksheetType ? $sourceType->material_fields : [];
+        $configuredLotFieldKeys = collect($materialFields)
             ->pluck('key')
             ->filter()
             ->values();
